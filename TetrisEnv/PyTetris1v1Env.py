@@ -30,7 +30,7 @@ class PyTetris1v1Env(py_environment.PyEnvironment):
         idx: int,
         gamma: float = 0.99,
         num_row_tiers: int = 2,
-        use_shaping: bool = False,
+        use_shaping: bool = True,
         b2b_gap_coef: float = 0.0,
     ) -> None:
         self._max_holes = max_holes
@@ -202,6 +202,8 @@ class PyTetris1v1Env(py_environment.PyEnvironment):
         action1 = combined_action[:15]
         action2 = combined_action[15:]
 
+        pre_b2b = self._env1._scorer._b2b
+
         # --- Execute both players' actions ---
         top_out1, clear1, attack1, net1, _ = self._step_one_player(self._env1, action1)
         top_out2, clear2, attack2, net2, _ = self._step_one_player(self._env2, action2)
@@ -243,18 +245,27 @@ class PyTetris1v1Env(py_environment.PyEnvironment):
             p2_died = True
 
         # --- Reward for player 1 ---
-        b2b_level = max(0, self._env1._scorer._b2b)
-        b2b_mult = 1.0 + 0.5 * b2b_level + 2.0 * max(0, b2b_level - 3)
-        attack_reward = self._env1._attack_reward * net1 * b2b_mult
+        attack_reward = self._env1._attack_reward * net1
+
+        b2b_val = self._env1._scorer._b2b
+        combo_val = self._env1._scorer._combo
 
         if self._use_shaping:
-            b2b_val = self._env1._scorer._b2b
-            combo_val = self._env1._scorer._combo
-            current_phi = self._env1._calculate_potential(b2b_val, combo_val, h1, holes1, sky1, bump1)
+            current_phi = self._env1._calculate_potential(
+                b2b_val, combo_val, h1, holes1, sky1, bump1
+            )
             shaping_reward = (self._gamma * current_phi) - self._env1._last_phi
             self._env1._last_phi = current_phi
         else:
             shaping_reward = 0.0
+
+        if b2b_val > pre_b2b:
+            extension_bonus = (
+                self._env1._b2b_extend_flat
+                + self._env1._b2b_extend_scale * max(0, b2b_val)
+            )
+        else:
+            extension_bonus = 0.0
 
         # --- B2B gap potential-based shaping ---
         if self._b2b_gap_coef > 0.0:
@@ -268,7 +279,10 @@ class PyTetris1v1Env(py_environment.PyEnvironment):
         death_penalty = self._env1._death_penalty if p1_died else 0.0
         win_reward = self._win_reward if p2_died and not p1_died else 0.0
 
-        total_reward = attack_reward + shaping_reward + b2b_gap_reward + death_penalty + win_reward
+        total_reward = (
+            attack_reward + shaping_reward + extension_bonus
+            + b2b_gap_reward + death_penalty + win_reward
+        )
 
         # --- Fill queues ---
         self._env1._queue = self._env1._fill_queue(self._env1._queue)
