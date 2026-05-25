@@ -63,7 +63,6 @@ class PyTetris1v1Env(py_environment.PyEnvironment):
             auto_push_garbage=False,
             auto_fill_queue=False,
             num_row_tiers=num_row_tiers,
-            use_shaping=use_shaping,
         )
         self._env2 = PyTetrisEnv(
             queue_size=queue_size,
@@ -81,7 +80,6 @@ class PyTetris1v1Env(py_environment.PyEnvironment):
             auto_push_garbage=False,
             auto_fill_queue=False,
             num_row_tiers=num_row_tiers,
-            use_shaping=use_shaping,
         )
 
         self._step_num = 0
