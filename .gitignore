@@ -1,10 +1,7 @@
-/.ipynb_checkpoints
-**/__pycache__
-**/wandb
-**/nohup.out
-datasets/
-**/**checkpoint**
-build/
-*.egg-info/
+*.egg-info*
+/build
+/wandb
+/logdir
+/tests
+*__pycache__*
 *.so
-tetrio/
