@@ -14,13 +14,46 @@ import random
 import copy
 from typing import List, Dict, Tuple, Optional
 
+# Dense placement action space: is_hold(2) * rot(4) * col(10) * spin(4).
+NUM_PLACEMENT_ACTIONS = 320
+
+# Trace garbage above this many rows is treated as a surge (a recorded trace carries no b2b
+# state, so row count is the only available surge signal; live 1v1 attacks use the real flag).
+TRACE_SURGE_THRESHOLD = 6
+
+
+def _split_into_waves(num_rows: int) -> list:
+    """Even 3-wave split with earlier waves carrying the remainder (7 -> 3,2,2), so the larger
+    wave lands first."""
+    base, rem = divmod(num_rows, 3)
+    return [base + (1 if i < rem else 0) for i in range(3)]
+
+
+def _surge_segments(num_rows: int) -> list:
+    """Trace garbage: 3 waves when the row count alone marks a surge (>6), else one slab."""
+    return _split_into_waves(num_rows) if num_rows > TRACE_SURGE_THRESHOLD else [num_rows]
+
+
+# 40-row board = 20 visible + 20 buffer; row 0 = top. Pieces spawn just above the visible field
+# and top out when the piece-agnostic spawn box (rows 17-18, cols 3-6) is blocked (matches fusion).
+VISIBLE_ROWS = 20
+SPAWN_ROW = 17
+DEATH_HEIGHT_CAP = 35
+SPAWN_ENVELOPE = np.array(
+    [[17, 3], [17, 4], [17, 5], [18, 3], [18, 4], [18, 5], [18, 6]], dtype=np.int32
+)
+
+
+def spawn_envelope_blocked(board: np.ndarray) -> bool:
+    """True if the 7-cell spawn box is obstructed. `board` is the full (40,10) occupancy board."""
+    return bool(np.any(board[SPAWN_ENVELOPE[:, 0], SPAWN_ENVELOPE[:, 1]] != 0.0))
+
 
 class PyTetrisEnv(py_environment.PyEnvironment):
     def __init__(
         self,
         queue_size: int,
         max_holes: Optional[int],
-        max_height: int,
         max_steps: Optional[int],
         max_len: int,
         pathfinding: bool,
@@ -37,6 +70,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         use_shaping: bool = True,
         b2b_extend_flat: float = 1.5,
         b2b_extend_scale: float = 1.0,
+        placement_candidates: bool = False,
+        garbage_traces: Optional[list] = None,
+        garbage_trace_cap: int = 10,
     ) -> None:
         self._attack_reward = 1.0
         self._b2b_coef = 2.0
@@ -51,7 +87,6 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         self._b2b_extend_scale = b2b_extend_scale
 
         self._max_holes = max_holes
-        self._max_height = max_height
         self._max_steps = max_steps
         self._max_len = max_len
         self._pathfinding = pathfinding
@@ -61,6 +96,22 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         self._garbage_min = garbage_min
         self._garbage_max = garbage_max
         self._garbage_push_delay = garbage_push_delay
+
+        # Trace-replay garbage: when set, incoming garbage replays a recorded
+        # per-step attack stream (rows per step) instead of the chance model.
+        if garbage_traces is not None:
+            garbage_traces = [t for t in garbage_traces if len(t) > 0]
+        self._garbage_traces = garbage_traces or None
+        self._garbage_trace_cap = garbage_trace_cap
+        self._garbage_trace: Optional[np.ndarray] = None
+        self._garbage_trace_pos = 0
+
+        # Cumulative garbage telemetry (both modes); _garbage_max_event is
+        # read-and-reset by the trainer per logging window.
+        self._garbage_spawned_rows = 0
+        self._garbage_spawned_events = 0
+        self._garbage_pushed_rows = 0
+        self._garbage_max_event = 0
 
         self._gamma = gamma
         self._auto_push_garbage = auto_push_garbage
@@ -72,11 +123,13 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         self._random = random.Random(seed)
         self._tetrio_rng = TetrioRNG(seed)
 
-        self._board = np.zeros((24, 10), dtype=np.float32)
-        self._vis_board = np.zeros((24, 10), dtype=np.int32)
+        self._board = np.zeros((40, 10), dtype=np.float32)
+        self._vis_board = np.zeros((40, 10), dtype=np.int32)
 
         self._rotation_system = RotationSystem()
-        self._key_sequence_finder = CKeySequenceFinder(self._rotation_system, num_row_tiers=num_row_tiers)
+        self._key_sequence_finder = CKeySequenceFinder(
+            self._rotation_system, num_row_tiers=num_row_tiers
+        )
         self._hole_finder = CHoleFinder()
         self._scorer = Scorer()
 
@@ -97,6 +150,10 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         self._garbage_queue: List[Tuple[int, int, int]] = []
 
         self._episode_ended = False
+
+        # Placement-model RL rollout: expose per-step candidate placements (dense
+        # by action index, from pathfinding) so the candidate-ranking net can be driven.
+        self._placement_candidates = placement_candidates
 
         self._observation_spec = {
             "board": array_spec.BoundedArraySpec(
@@ -127,6 +184,18 @@ class PyTetrisEnv(py_environment.PyEnvironment):
                 shape=(160 * num_row_tiers, max_len), dtype=np.int64, name="sequences"
             ),
         }
+        if placement_candidates:
+            self._observation_spec["cand_scores"] = array_spec.ArraySpec(
+                shape=(NUM_PLACEMENT_ACTIONS,), dtype=np.float32, name="cand_scores"
+            )
+            self._observation_spec["cand_landing_rows"] = array_spec.ArraySpec(
+                shape=(NUM_PLACEMENT_ACTIONS,), dtype=np.int32, name="cand_landing_rows"
+            )
+            self._observation_spec["cand_sequences"] = array_spec.ArraySpec(
+                shape=(NUM_PLACEMENT_ACTIONS, max_len),
+                dtype=np.int64,
+                name="cand_sequences",
+            )
 
         self._action_spec = array_spec.BoundedArraySpec(
             shape=(15,), dtype=np.int64, minimum=0, maximum=11, name="key_sequence"
@@ -157,25 +226,37 @@ class PyTetrisEnv(py_environment.PyEnvironment):
     def reward_spec(self) -> Dict[str, array_spec.ArraySpec]:
         return self._reward_spec
 
-    def _calculate_potential(self, b2b: int, combo: int, height: float, holes: float, skyline: float, bumpiness: float) -> float:
-        
+    def _calculate_potential(
+        self,
+        b2b: int,
+        combo: int,
+        height: float,
+        holes: float,
+        skyline: float,
+        bumpiness: float,
+    ) -> float:
+
         b2b_level = max(0.0, b2b)
         surge_lines = b2b_level if b2b_level >= 4 else 0
         combo_level = max(0.0, combo)
 
         # Main goal (is to blow up and act like I don't know nobody ackackackackack)
         phi_target = (
-            (self._b2b_coef * np.log(1 + b2b_level)) +
-            (self._surge_coef * (1.15 ** surge_lines - 1)) +
-            (self._combo_coef * np.log(1 + combo_level))
+            (self._b2b_coef * np.log(1 + b2b_level))
+            + (self._surge_coef * (1.15**surge_lines - 1))
+            + (self._combo_coef * np.log(1 + combo_level))
         )
 
         # Survival
-        height_norm = height / self._max_height
-        phi_safety = self._safety_coef * (height_norm ** 2)
+        height_norm = height / VISIBLE_ROWS
+        phi_safety = self._safety_coef * (height_norm**2)
 
         # Cleanliness
-        phi_clean = (self._hole_coef * holes) + (self._skyline_coef * skyline) + (self._bumpy_coef * bumpiness)
+        phi_clean = (
+            (self._hole_coef * holes)
+            + (self._skyline_coef * skyline)
+            + (self._bumpy_coef * bumpiness)
+        )
 
         return phi_target - phi_safety - phi_clean
 
@@ -204,6 +285,15 @@ class PyTetrisEnv(py_environment.PyEnvironment):
 
         # Reset garbage queue
         self._garbage_queue = []
+
+        # Trace-replay: draw a fresh trace + start offset for this episode.
+        if self._garbage_traces:
+            self._garbage_trace = self._garbage_traces[
+                self._random.randrange(len(self._garbage_traces))
+            ]
+            self._garbage_trace_pos = self._random.randrange(len(self._garbage_trace))
+        else:
+            self._garbage_trace = None
 
         self._episode_ended = False
 
@@ -249,7 +339,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         garbage_pushed = False
         if self._auto_push_garbage and clear == 0:  # No lines were cleared
             self._tick_garbage_timers()
-            board, vis_board, garbage_pushed = self._push_garbage_to_board(board, vis_board)
+            board, vis_board, garbage_pushed = self._push_garbage_to_board(
+                board, vis_board
+            )
 
         # Check if new garbage should be added to queue
         self._add_to_garbage_queue()
@@ -271,7 +363,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         attack_reward = self._attack_reward * attack
 
         if self._use_shaping:
-            current_phi = self._calculate_potential(b2b_val, combo_val, height_val, holes_val, skyline_val, bumpy_val)
+            current_phi = self._calculate_potential(
+                b2b_val, combo_val, height_val, holes_val, skyline_val, bumpy_val
+            )
             shaping_reward = (self._gamma * current_phi) - self._last_phi
         else:
             current_phi = 0.0
@@ -280,7 +374,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         # Bonus for b2b-maintaining clears (spin/Tetris/PC). Fires only on
         # extension events so it can't be farmed by stalling without clearing.
         if b2b_val > pre_b2b:
-            extension_bonus = self._b2b_extend_flat + self._b2b_extend_scale * max(0, b2b_val)
+            extension_bonus = self._b2b_extend_flat + self._b2b_extend_scale * max(
+                0, b2b_val
+            )
         else:
             extension_bonus = 0.0
 
@@ -288,12 +384,17 @@ class PyTetrisEnv(py_environment.PyEnvironment):
             holes_val > self._max_holes if self._max_holes is not None else False
         )
 
-        # Check for top-out caused by garbage
-        garbage_top_out = np.any(board[: 24 - self._max_height] != 0.0)
+        # Check for top-out caused by garbage (spawn box blocked or a column at the height cap)
+        garbage_top_out = self._is_top_out(board)
 
         died = top_out or exceeded_holes or garbage_top_out
 
-        total_reward = attack_reward + shaping_reward + extension_bonus + (self._death_penalty if died else 0.0)
+        total_reward = (
+            attack_reward
+            + shaping_reward
+            + extension_bonus
+            + (self._death_penalty if died else 0.0)
+        )
 
         if self._auto_fill_queue:
             queue = self._fill_queue(queue)
@@ -370,7 +471,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
                         self._lock_piece(active_piece, board, vis_board, queue)
                     )
 
-                    attack, is_spin = self._scorer.judge(active_piece, board, next_board, clear)
+                    attack, is_spin = self._scorer.judge(
+                        active_piece, board, next_board, clear
+                    )
 
         return (
             top_out,
@@ -385,9 +488,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         )
 
     def _spawn_piece(self, piece_type: PieceType) -> Piece:
-        # All pieces spawn 3 cells from the left on a default board
+        # All pieces spawn 3 cells from the left, just above the visible field (SPAWN_ROW).
         # For the O piece, this is actually 4 cells including the padding
-        spawn_loc = np.array([0, 3], np.int32)
+        spawn_loc = np.array([SPAWN_ROW, 3], np.int32)
         cells = self._rotation_system.orientations[piece_type][0]
 
         return Piece(piece_type=piece_type, loc=spawn_loc, r=0, cells=cells)
@@ -397,7 +500,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         pieces = np.array([piece.value for piece in pieces], dtype=np.int64)
 
         total_garbage = self._get_total_garbage()
-        stats = np.array([self._scorer._b2b, self._scorer._combo, total_garbage], dtype=np.float32)
+        stats = np.array(
+            [self._scorer._b2b, self._scorer._combo, total_garbage], dtype=np.float32
+        )
 
         if self._pathfinding:
             non_hold_sequences = self._key_sequence_finder.find_all(
@@ -420,17 +525,55 @@ class PyTetrisEnv(py_environment.PyEnvironment):
 
             sequences = np.concatenate([non_hold_sequences, hold_sequences], axis=0)
         else:
-            sequences = np.zeros((160 * self._num_row_tiers, self._max_len), dtype=np.int64)
+            sequences = np.zeros(
+                (160 * self._num_row_tiers, self._max_len), dtype=np.int64
+            )
 
         observation = {
-            "board": self._board[..., None],
-            "vis_board": self._vis_board[..., None],
+            "board": self._board[-24:][..., None],
+            "vis_board": self._vis_board[-24:][..., None],
             "pieces": pieces,
             "b2b_combo_garbage": stats,
             "sequences": sequences,
         }
 
+        if self._placement_candidates:
+            cand_scores, cand_rows, cand_seqs = self._enumerate_placement_candidates()
+            observation["cand_scores"] = cand_scores
+            observation["cand_landing_rows"] = cand_rows
+            observation["cand_sequences"] = cand_seqs
+
         return observation
+
+    def _enumerate_placement_candidates(
+        self,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Dense-320 placement candidates from pathfinding (the full legal set, no death-pruning
+        — death is this env's termination, not a filter, so a spawnable board never yields an
+        empty set). cand_scores is a validity sentinel (0.0 valid / -1e30 empty); the net ranks
+        and RL gets its value target from returns. Runs in-subprocess so it parallelizes."""
+        scores = np.full(NUM_PLACEMENT_ACTIONS, -1e30, dtype=np.float32)
+        rows = np.zeros(NUM_PLACEMENT_ACTIONS, dtype=np.int32)
+        seqs = np.full((NUM_PLACEMENT_ACTIONS, self._max_len), Keys.PAD, dtype=np.int64)
+
+        hold_piece = (
+            self._spawn_piece(self._hold_piece)
+            if self._hold_piece != PieceType.N
+            else self._spawn_piece(self._queue[0])
+        )
+        for offset, is_hold, piece in (
+            (0, False, self._active_piece),
+            (160, True, hold_piece),
+        ):
+            sq, lr = self._key_sequence_finder.find_placement_candidates(
+                board=self._board, piece=piece, max_len=self._max_len, is_hold=is_hold
+            )
+            idx = offset + np.flatnonzero(lr >= 0)
+            valid = lr >= 0
+            scores[idx] = 0.0
+            rows[idx] = lr[valid]
+            seqs[idx] = sq[valid]
+        return scores, rows, seqs
 
     def _convert_to_keys(self, action: Dict[str, int]) -> List[int]:
         hold = Moves._holds[action["hold"]]
@@ -583,7 +726,7 @@ class PyTetrisEnv(py_environment.PyEnvironment):
 
         active_piece = self._spawn_piece(queue.pop(0))
 
-        top_out = np.any(board[: 24 - self._max_height] != 0.0)
+        top_out = self._is_top_out(board)
 
         return clears, top_out, active_piece, board, vis_board, queue
 
@@ -609,27 +752,64 @@ class PyTetrisEnv(py_environment.PyEnvironment):
         return board, vis_board, clears
 
     def _add_to_garbage_queue(self) -> None:
-        """Generate garbage and add it to the garbage queue based on chance."""
-        if self._garbage_chance <= 0.0 or self._garbage_max <= 0:
-            return
-
-        if self._random.random() > self._garbage_chance:
-            return
-
-        if self._garbage_min == self._garbage_max:
-            num_garbage_rows = self._garbage_min
-        else:
-            num_garbage_rows = self._random.randint(
-                self._garbage_min, self._garbage_max
+        """Generate garbage and add it to the garbage queue: replay the assigned
+        attack trace when one is set, else roll the chance model."""
+        if self._garbage_trace is not None:
+            num_garbage_rows = int(
+                min(
+                    self._garbage_trace[
+                        self._garbage_trace_pos % len(self._garbage_trace)
+                    ],
+                    self._garbage_trace_cap,
+                )
             )
+            self._garbage_trace_pos += 1
+            if num_garbage_rows <= 0:
+                return
+        else:
+            if self._garbage_chance <= 0.0 or self._garbage_max <= 0:
+                return
 
-        if num_garbage_rows <= 0:
-            return
+            if self._random.random() > self._garbage_chance:
+                return
+
+            if self._garbage_min == self._garbage_max:
+                num_garbage_rows = self._garbage_min
+            else:
+                num_garbage_rows = self._random.randint(
+                    self._garbage_min, self._garbage_max
+                )
+
+            if num_garbage_rows <= 0:
+                return
 
         empty_column = self._random.randint(0, 9)
 
-        # Add garbage instance to queue with push delay timer
-        self._garbage_queue.append((num_garbage_rows, empty_column, self._garbage_push_delay))
+        self._garbage_spawned_rows += num_garbage_rows
+        self._garbage_spawned_events += 1
+        if num_garbage_rows > self._garbage_max_event:
+            self._garbage_max_event = num_garbage_rows
+
+        # Trace surges (>6 rows) arrive as 3 even waves instead of one slab (see
+        # _surge_segments); chance-model garbage is never split.
+        segments = (
+            _surge_segments(num_garbage_rows)
+            if self._garbage_trace is not None
+            else [num_garbage_rows]
+        )
+        for seg in segments:
+            self._garbage_queue.append((seg, empty_column, self._garbage_push_delay))
+
+    def _receive_attack(self, num_rows: int, empty_column: int, is_surge: bool) -> None:
+        """Queue an incoming 1v1 attack. An actual b2b surge (the sender's >=4 chain breaking,
+        per Scorer.judge) arrives as 3 even waves (larger first) sharing the hole column + push
+        timer; any other attack lands as one slab. Surge is classified from the sender's clear,
+        not the row count."""
+        if num_rows <= 0:
+            return
+        segments = _split_into_waves(num_rows) if is_surge else [num_rows]
+        for seg in segments:
+            self._garbage_queue.append((seg, empty_column, self._garbage_push_delay))
 
     def _tick_garbage_timers(self) -> None:
         """Decrement push_timer on all queued garbage (called on non-clear steps)."""
@@ -650,6 +830,7 @@ class PyTetrisEnv(py_environment.PyEnvironment):
             return board, vis_board, False
 
         num_garbage_rows, empty_column, _ = self._garbage_queue.pop(0)
+        self._garbage_pushed_rows += num_garbage_rows
 
         garbage_rows = np.ones((num_garbage_rows, 10), dtype=np.float32)
         garbage_rows[:, empty_column] = 0.0
@@ -674,7 +855,11 @@ class PyTetrisEnv(py_environment.PyEnvironment):
                 self._garbage_queue.pop(0)
             else:
                 # Partially reduce garbage instance
-                self._garbage_queue[0] = (num_garbage_rows - lines_to_remove, empty_column, timer)
+                self._garbage_queue[0] = (
+                    num_garbage_rows - lines_to_remove,
+                    empty_column,
+                    timer,
+                )
                 lines_to_remove = 0
 
     def _get_total_garbage(self) -> int:
@@ -721,3 +906,9 @@ class PyTetrisEnv(py_environment.PyEnvironment):
 
         # Return heights, holes, and bumpy
         return height_val, holes_val, skyline_val, bumpy_val
+
+    def _is_top_out(self, board: np.ndarray) -> bool:
+        """Top-out = the spawn box is blocked, or a column reaches the height cap. Two
+        separate checks; `board` is the full (40,10) occupancy board."""
+        max_h = int(np.max(self._get_heights(board)))
+        return spawn_envelope_blocked(board) or max_h >= DEATH_HEIGHT_CAP
